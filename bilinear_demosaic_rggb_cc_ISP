@@ -1,0 +1,167 @@
+import cv2
+import rawpy
+import matplotlib.pyplot as plt
+import numpy as np
+
+file_path = "proba.dng"
+
+raw = rawpy.imread(file_path)
+bayer = raw.raw_image_visible  # Bayer mintás nyers adatkép
+h,w = bayer.shape
+pattern = raw.raw_pattern      # RGGB / BGGR mintázat
+print(f"A pattern:\n{pattern}\n")
+
+print(f"Type of the raw image: {bayer.dtype}")
+print(f"Min. value: {bayer.min()}\nMax. value: {bayer.max()}")
+print(f"A bayer kép felbontása:{bayer.shape}\n")
+print(f"Black level perchannel: {raw.black_level_per_channel}")
+# np.int16 interpoláció levágódik, sötétebb lesz a kép
+new_colored_pattern = np.zeros(shape=(bayer.shape[0], bayer.shape[1], 3), dtype=np.float32)
+print(new_colored_pattern.shape)
+
+def red(row, col):
+    R = bayer[row, col]
+    G = (bayer[row, col-1]+
+         bayer[row, col+1]+
+         bayer[row-1, col]+
+        bayer[row+1, col]
+    )/4
+    B = (bayer[row-1, col-1]+
+         bayer[row-1, col+1]+
+         bayer[row+1, col-1]+
+        bayer[row+1, col+1]
+    )/4
+
+    return R,G,B
+
+def green_even(row, col):
+    R = (bayer[row, col-1]+
+         bayer[row, col+1]
+         )/2
+
+    G = bayer[row, col]
+
+    B = (bayer[row+1, col]+
+         bayer[row-1, col]
+         )/2
+
+    return R, G, B
+
+def green_odd(row, col):
+    B = (bayer[row, col-1]+
+         bayer[row, col+1]
+         )/2
+
+    G = bayer[row, col]
+
+    R = (bayer[row+1, col]+
+         bayer[row-1, col]
+         )/2
+
+    return R, G, B
+
+def blue(row, col):
+    G = (bayer[row, col - 1] +
+         bayer[row, col + 1] +
+         bayer[row - 1, col] +
+         bayer[row + 1, col]
+         ) / 4
+    R = (bayer[row - 1, col - 1] +
+         bayer[row - 1, col + 1] +
+         bayer[row + 1, col - 1] +
+         bayer[row + 1, col + 1]
+         ) / 4
+    B = bayer[row, col]
+
+    return R, G, B
+
+#  -2 miatt az első sorok maradnak fekete fehérek a felbontás kisebb lesz!!!!
+for row in range(1, bayer.shape[0] - 1):
+    for col in range(1, bayer.shape[1] - 1):
+        if row % 2 == 0 and col % 2 == 0:
+            new_colored_pattern[row,col] = red(row,col)
+        elif row % 2 == 0 and col % 2 != 0:
+            new_colored_pattern[row,col] = green_even(row,col)
+        elif row % 2 != 0 and col % 2 == 0:
+            new_colored_pattern[row, col] = green_odd(row, col)
+        elif row % 2 != 0 and col % 2 != 0:
+            new_colored_pattern[row, col] = blue(row,col)
+
+
+rgb = new_colored_pattern
+
+#--- Normalize sensor values ---
+rgb /= np.max(rgb)
+
+# --- White balance ---
+wb = np.array(raw.camera_whitebalance[:3], dtype=np.float32)
+wb /= wb[1]  # green = 1
+rgb[:,:,0] *= wb[0]
+rgb[:,:,1] *= wb[1]
+rgb[:,:,2] *= wb[2]
+
+W = np.diag([2.0224614, 1.0, 1.2515863])
+
+print(f"White Balance Diagonal matrix:\n{W}")
+
+with rawpy.imread("proba.dng") as raw:
+    cam2xyz = raw.color_matrix
+    print(cam2xyz)
+
+m_cam = cam2xyz[:,:-1]
+print(m_cam)
+
+# D65-hoz használt mátrix
+M_xyz2srgb = np.array([
+    [ 3.2406, -1.5372, -0.4986],
+    [-0.9689,  1.8758,  0.0415],
+    [ 0.0557, -0.2040,  1.0570]
+], dtype=np.float32)
+
+# D50-hez használt matrix
+M_xyz2rgb_D50 = np.array([
+    [ 3.1338561, -1.6168667, -0.4906146],
+    [-0.9787684,  1.9161415,  0.0334540],
+    [ 0.0719453, -0.2289914,  1.4052427]
+], dtype=np.float32)
+
+
+# Nem kell mégegyszer WB M_xyz2srgb @ m_cam @ W
+ccm_d50 = M_xyz2rgb_D50 @ m_cam
+ccm_d65 = M_xyz2srgb @ m_cam
+
+
+# -------------------------
+# CCM (D50 ↔ D65 interpolation)
+# -------------------------
+ccm = 0.5 * ccm_d50 + (1-0.5) * ccm_d65
+ccm_norm = ccm / ccm.sum(axis=1, keepdims=True)
+print(ccm_norm)
+rgb_lin = rgb @ ccm.T
+rgb_lin = np.clip(rgb_lin, 0, 1)
+
+
+rgb_lin = rgb.copy()
+rgb_lin = rgb_lin @ ccm.T  # matrix multiply minden pixelre
+
+
+# -------------------------
+# Optional Noise Reduction
+# -------------------------
+rgb_lin = cv2.bilateralFilter(rgb_lin, d=5, sigmaColor=0.05, sigmaSpace=5)
+
+
+# --- Clip és linear → sRGB gamma ---
+rgb_lin = np.clip(rgb_lin, 0, 1)
+def srgb_gamma(x):
+    return np.where(x <= 0.0031308,
+                    12.92 * x,
+                    1.055 * np.power(x, 1/2.4) - 0.055)
+
+rgb_srgb = srgb_gamma(rgb_lin)
+
+# --- Show ---
+plt.imshow(rgb_srgb)
+plt.title("Full pipeline: demosaic + WB + CCM + gamma")
+plt.axis('off')
+plt.show()
